@@ -1,0 +1,97 @@
+name: Pull Request
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install tools
+        uses: infrablocks/github-actions/asdf_install@v1
+      - name: Check
+        run: ./go test:code:check
+      - name: Notify Slack
+        if: ${{ !cancelled() }}
+        # arbitre ignore=continue-on-error
+        continue-on-error: true
+        run: ./go "slack:notify[${{ job.status }}]"
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+  test:
+    needs: [check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Shared with main.yaml's test job: one AWS apply at a time across the
+    # repo. Never cancelled, as a cancelled apply leaks resources
+    concurrency:
+      group: aws-integration
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install tools
+        uses: infrablocks/github-actions/asdf_install@v1
+      - name: Install secrets tools
+        run: ./scripts/ci/common/install-git-crypt.sh
+      - name: Unlock git-crypt
+        run: ./go git_crypt:unlock_with_encrypted_gpg_key
+        env:
+          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+      - name: Test
+        run: ./scripts/ci/steps/test.sh
+      - name: Upload terraform logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: terraform-logs
+          path: build/logs
+      - name: Notify Slack
+        if: ${{ !cancelled() }}
+        # arbitre ignore=continue-on-error
+        continue-on-error: true
+        run: ./go "slack:notify[${{ job.status }}]"
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+  merge-pull-request:
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The pull request's author, not github.actor, which is whoever last
+    # touched it
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install tools
+        uses: infrablocks/github-actions/asdf_install@v1
+      - name: Merge pull request
+        # --match-head-commit fails the merge if a commit landed after the
+        # checks passed
+        run: gh pr merge --merge --match-head-commit "$HEAD_SHA" "$PR_URL" --subject "$PR_TITLE [skip ci]"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Notify Slack
+        if: ${{ !cancelled() }}
+        # arbitre ignore=continue-on-error
+        continue-on-error: true
+        run: ./go "slack:notify[${{ job.status }}]"
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
